@@ -28,28 +28,8 @@
 //! ```
 
 use capsules_core::driver;
-use kernel::errorcode::into_statuscode;
-
-/// Syscall driver number.
-pub const DRIVER_NUM: usize = driver::NUM::Sha as usize;
-
-/// Ids for read-only allow buffers
-mod ro_allow {
-    pub const DATA: usize = 1;
-    pub const COMPARE: usize = 2;
-    /// The number of allow buffers the kernel stores for this grant
-    pub const COUNT: u8 = 3;
-}
-
-/// Ids for read-write allow buffers
-mod rw_allow {
-    pub const DEST: usize = 2;
-    /// The number of allow buffers the kernel stores for this grant
-    pub const COUNT: u8 = 3;
-}
-
 use core::cell::Cell;
-
+use kernel::errorcode::into_statuscode;
 use kernel::grant::{AllowRoCount, AllowRwCount, Grant, UpcallCount};
 use kernel::hil::digest;
 use kernel::processbuffer::{ReadableProcessBuffer, WriteableProcessBuffer};
@@ -59,7 +39,48 @@ use kernel::utilities::leasable_buffer::SubSlice;
 use kernel::utilities::leasable_buffer::SubSliceMut;
 use kernel::{ErrorCode, ProcessId};
 
+/// Syscall driver number.
+pub const DRIVER_NUM: usize = driver::NUM::Sha as usize;
+
+/// Upcalls for SHA operations completing.
+mod upcall {
+    pub const COMPLETE: usize = 0;
+    pub const COUNT: u8 = 1;
+}
+
+/// Ids for read-only allow buffers
+mod ro_allow {
+    pub const DATA: usize = 0;
+    pub const COMPARE: usize = 1;
+    /// The number of allow buffers the kernel stores for this grant
+    pub const COUNT: u8 = 2;
+}
+
+/// Ids for read-write allow buffers
+mod rw_allow {
+    pub const DEST: usize = 0;
+    /// The number of allow buffers the kernel stores for this grant
+    pub const COUNT: u8 = 1;
+}
+
+#[derive(Copy, Clone, PartialEq)]
+enum UserSpaceOp {
+    Run,
+    Update,
+    Verify,
+}
+
+#[derive(Default)]
+pub struct App {
+    pending_run_app: Option<ProcessId>,
+    sha_operation: ShaOperation,
+    op: Cell<Option<UserSpaceOp>>,
+    data_offset: usize,
+}
+
+#[derive(Default)]
 enum ShaOperation {
+    #[default]
     Sha256,
     Sha384,
     Sha512,
@@ -72,7 +93,7 @@ pub struct ShaDriver<'a, H: digest::Digest<'a, DIGEST_LEN>, const DIGEST_LEN: us
 
     apps: Grant<
         App,
-        UpcallCount<1>,
+        UpcallCount<{ upcall::COUNT }>,
         AllowRoCount<{ ro_allow::COUNT }>,
         AllowRwCount<{ rw_allow::COUNT }>,
     >,
@@ -111,53 +132,50 @@ impl<
         }
     }
 
-    fn run(&self) -> Result<(), ErrorCode> {
-        self.processid.map_or(Err(ErrorCode::RESERVE), |processid| {
-            self.apps
-                .enter(processid, |app, kernel_data| {
-                    match app.sha_operation {
-                        Some(ShaOperation::Sha256) => self.sha.set_mode_sha256()?,
-                        Some(ShaOperation::Sha384) => self.sha.set_mode_sha384()?,
-                        Some(ShaOperation::Sha512) => self.sha.set_mode_sha512()?,
-                        _ => return Err(ErrorCode::INVAL),
-                    }
+    fn run(&self, processid: ProcessId) -> Result<(), ErrorCode> {
+        // Save this process as the active process.
+        self.processid.set(processid);
 
-                    kernel_data
-                        .get_readonly_processbuffer(ro_allow::DATA)
-                        .and_then(|data| {
-                            data.enter(|data| {
-                                let mut static_buffer_len = 0;
-                                self.data_buffer.map(|buf| {
-                                    // Determine the size of the static buffer we have
-                                    static_buffer_len = buf.len();
+        self.apps
+            .enter(processid, |app, kernel_data| {
+                // First, set the operation of the underlying hasher.
+                match app.sha_operation {
+                    ShaOperation::Sha256 => self.sha.set_mode_sha256()?,
+                    ShaOperation::Sha384 => self.sha.set_mode_sha384()?,
+                    ShaOperation::Sha512 => self.sha.set_mode_sha512()?,
+                }
 
-                                    if static_buffer_len > data.len() {
-                                        static_buffer_len = data.len()
-                                    }
+                // Now, start copying data from the allowed buffer into our `data_buffer`
+                // and then share that data with the underlying hasher.
+                kernel_data
+                    .get_readonly_processbuffer(ro_allow::DATA)
+                    .and_then(|data| {
+                        data.enter(|data| {
+                            self.data_buffer.take().map_or(Err(ErrorCode::FAIL), |buf| {
+                                // Copy as much data as we have or as much as we can fit in our
+                                // kernel buffer.
+                                let copy_len = core::cmp::min(data.len(), buf.len());
+                                let _ =
+                                    data[0..copy_len].copy_to_slice_or_err(&mut buf[0..copy_len]);
 
-                                    self.data_copied.set(static_buffer_len);
+                                // Save how far into the buffer we are.
+                                app.data_offset = copy_len;
 
-                                    // Copy the data into the static buffer
-                                    data[..static_buffer_len]
-                                        .copy_to_slice(&mut buf[..static_buffer_len]);
-                                });
-
-                                // Add the data from the static buffer to the HMAC
-                                let mut lease_buf = SubSliceMut::new(
-                                    self.data_buffer.take().ok_or(ErrorCode::RESERVE)?,
-                                );
-                                lease_buf.slice(0..static_buffer_len);
-                                if let Err(e) = self.sha.add_mut_data(lease_buf) {
-                                    self.data_buffer.replace(e.1.take());
-                                    return Err(e.0);
+                                // Add data to the hasher.
+                                let mut lease_buf = SubSliceMut::new(buf);
+                                lease_buf.slice(0..copy_len);
+                                if let Err((e, buf)) = self.sha.add_mut_data(lease_buf) {
+                                    self.data_buffer.replace(buf.take());
+                                    Err(e)
+                                } else {
+                                    Ok(())
                                 }
-                                Ok(())
                             })
                         })
-                        .unwrap_or(Err(ErrorCode::RESERVE))
-                })
-                .unwrap_or_else(|err| Err(err.into()))
-        })
+                    })
+                    .unwrap_or(Err(ErrorCode::RESERVE))
+            })
+            .unwrap_or_else(|err| Err(err.into()))
     }
 
     fn check_queue(&self) {
@@ -173,7 +191,7 @@ impl<
                     // Mark this driver as being in use.
                     self.processid.set(processid);
                     // Actually make the buzz happen.
-                    self.run() == Ok(())
+                    self.run(processid) == Ok(())
                 })
             });
             if started_command {
@@ -230,122 +248,82 @@ impl<
     fn add_data_done(&self, _result: Result<(), ErrorCode>, _data: SubSlice<'static, u8>) {}
 
     fn add_mut_data_done(&self, _result: Result<(), ErrorCode>, data: SubSliceMut<'static, u8>) {
-        self.processid.map(move |id| {
+        // Unconditionally return our kernel buffer.
+        self.data_buffer.replace(data.take());
+
+        // Continue with the active process. If there is more data to add, do that.
+        // If all data has been added, then do the requested operation.
+        self.processid.map(move |processid| {
             self.apps
-                .enter(id, move |app, kernel_data| {
-                    let mut data_len = 0;
-                    let mut exit = false;
-                    let mut static_buffer_len = 0;
+                .enter(processid, move |app, kernel_data| {
+                    // Check if we have more data to copy.
 
-                    self.data_buffer.replace(data.take());
+                    kernel_data
+                        .get_readonly_processbuffer(ro_allow::DATA)
+                        .and_then(|data| {
+                            data.enter(|data| {
+                                let remaining = data.len() - app.data_offset;
 
-                    self.data_buffer.map(|buf| {
-                        let ret = kernel_data
-                            .get_readonly_processbuffer(ro_allow::DATA)
-                            .and_then(|data| {
-                                data.enter(|data| {
-                                    // Determine the size of the static buffer we have
-                                    static_buffer_len = buf.len();
+                                if remaining > 0 {
+                                    // More data to add.
+                                    self.data_buffer.take().map(|buf| {
+                                        let copy_len = core::cmp::min(remaining, buf.len());
+                                        let src_start = app.data_offset;
+                                        let src_end = src_start + copy_len;
 
-                                    // Determine how much data we have already copied
-                                    let copied_data = self.data_copied.get();
+                                        let _ = data[src_start..src_end]
+                                            .copy_to_slice_or_err(&mut buf[0..copy_len]);
 
-                                    data_len = data.len();
+                                        // Save how far into the buffer we are.
+                                        app.data_offset = src_end;
 
-                                    if data_len > copied_data {
-                                        let remaining_data = &data[copied_data..];
-                                        let remaining_len = data_len - copied_data;
-
-                                        if remaining_len < static_buffer_len {
-                                            remaining_data.copy_to_slice(&mut buf[..remaining_len]);
-                                        } else {
-                                            remaining_data[..static_buffer_len].copy_to_slice(buf);
+                                        // Add data to the hasher.
+                                        let mut lease_buf = SubSliceMut::new(buf);
+                                        lease_buf.slice(0..copy_len);
+                                        if let Err((e, buf)) = self.sha.add_mut_data(lease_buf) {
+                                            self.sha.clear_data();
+                                            self.processid.clear();
+                                            self.data_buffer.replace(buf.take());
+                                            // Notify the process.
+                                            let _ = kernel_data.schedule_upcall(
+                                                upcall::COMPLETE,
+                                                (into_statuscode(e.into()), 0, 0),
+                                            );
                                         }
-                                    }
-                                    Ok(())
-                                })
+                                    })
+                                } else {
+                                    // No more data to copy. Run the hash.
+                                    self.dest_buffer.take().map(|buf| {
+                                        if let Err((e, buf)) = self.sha.run(buf) {
+                                            // Error, clear the processid and data
+                                            self.sha.clear_data();
+                                            self.processid.clear();
+                                            self.dest_buffer.replace(buf);
+                                            // Notify the process.
+                                            let _ = kernel_data.schedule_upcall(
+                                                upcall::COMPLETE,
+                                                (into_statuscode(e.into()), 0, 0),
+                                            );
+                                        }
+                                    })
+                                }
                             })
-                            .unwrap_or(Err(ErrorCode::RESERVE));
-
-                        if ret == Err(ErrorCode::RESERVE) {
-                            // No data buffer, clear the processid and data
+                        })
+                        .map_err(|e| {
+                            // No longer a shared buffer. This is a problem.
                             self.sha.clear_data();
                             self.processid.clear();
-                            exit = true;
-                        }
-                    });
-
-                    if exit {
-                        return;
-                    }
-
-                    if static_buffer_len > 0 {
-                        let copied_data = self.data_copied.get();
-
-                        if data_len > copied_data {
-                            // Update the amount of data copied
-                            self.data_copied.set(copied_data + static_buffer_len);
-
-                            let mut lease_buf = SubSliceMut::new(self.data_buffer.take().unwrap());
-
-                            // Add the data from the static buffer to the HMAC
-                            if data_len < (copied_data + static_buffer_len) {
-                                lease_buf.slice(..(data_len - copied_data))
-                            }
-
-                            if self.sha.add_mut_data(lease_buf).is_err() {
-                                // Error, clear the processid and data
-                                self.sha.clear_data();
-                                self.processid.clear();
-                                return;
-                            }
-
-                            // Return as we don't want to run the digest yet
-                            return;
-                        }
-                    }
-
-                    // If we get here we are ready to run the digest, reset the copied data
-                    if app.op.get().unwrap() == UserSpaceOp::Run {
-                        if let Err(e) = self.calculate_digest() {
-                            let _ =
-                                kernel_data.schedule_upcall(0, (into_statuscode(e.into()), 0, 0));
-                        }
-                    } else if app.op.get().unwrap() == UserSpaceOp::Verify {
-                        let _ = kernel_data
-                            .get_readonly_processbuffer(ro_allow::COMPARE)
-                            .and_then(|compare| {
-                                compare.enter(|compare| {
-                                    let mut static_buffer_len = 0;
-                                    self.dest_buffer.map(|buf| {
-                                        // Determine the size of the static buffer we have
-                                        static_buffer_len = buf.len();
-
-                                        if static_buffer_len > compare.len() {
-                                            static_buffer_len = compare.len()
-                                        }
-
-                                        self.data_copied.set(static_buffer_len);
-
-                                        // Copy the data into the static buffer
-                                        compare[..static_buffer_len]
-                                            .copy_to_slice(&mut buf[..static_buffer_len]);
-                                    });
-                                })
-                            });
-
-                        if let Err(e) = self.verify_digest() {
-                            let _ =
-                                kernel_data.schedule_upcall(1, (into_statuscode(e.into()), 0, 0));
-                        }
-                    } else {
-                        let _ = kernel_data.schedule_upcall(0, (0, 0, 0));
-                    }
+                            let _ = kernel_data.schedule_upcall(
+                                upcall::COMPLETE,
+                                (into_statuscode(e.into()), 0, 0),
+                            );
+                        })
                 })
                 .map_err(|err| {
                     if err == kernel::process::Error::NoSuchApp
                         || err == kernel::process::Error::InactiveApp
                     {
+                        self.sha.clear_data();
                         self.processid.clear();
                     }
                 })
@@ -450,7 +428,7 @@ impl<
         const DIGEST_LEN: usize,
     > SyscallDriver for ShaDriver<'a, H, DIGEST_LEN>
 {
-    /// Setup and run the HMAC hardware
+    /// Setup and run a SHA hash.
     ///
     /// We expect userspace to setup buffers for the key, data and digest.
     /// These buffers must be allocated and specified to the kernel from the
@@ -467,10 +445,10 @@ impl<
     ///
     /// ### `command_num`
     ///
-    /// - `0`: set_algorithm
-    /// - `1`: run
-    /// - `2`: update
-    /// - `3`: finish
+    /// - `0`: driver check
+    /// - `1`: set_algorithm
+    /// - `2`: hash
+    /// - `3`: verify
     fn command(
         &self,
         command_num: usize,
@@ -478,117 +456,33 @@ impl<
         _data2: usize,
         processid: ProcessId,
     ) -> CommandReturn {
-        let match_or_empty_or_nonexistant = self.processid.map_or(true, |owning_app| {
-            // We have recorded that an app has ownership of the HMAC.
-
-            // If the HMAC is still active, then we need to wait for the operation
-            // to finish and the app, whether it exists or not (it may have crashed),
-            // still owns this capsule. If the HMAC is not active, then
-            // we need to verify that that application still exists, and remove
-            // it as owner if not.
-            if self.active.get() {
-                owning_app == processid
-            } else {
-                // Check the app still exists.
-                //
-                // If the `.enter()` succeeds, then the app is still valid, and
-                // we can check if the owning app matches the one that called
-                // the command. If the `.enter()` fails, then the owning app no
-                // longer exists and we return `true` to signify the
-                // "or_nonexistant" case.
-                self.apps
-                    .enter(owning_app, |_, _| owning_app == processid)
-                    .unwrap_or(true)
-            }
-        });
-
-        let app_match = self.processid.map_or(false, |owning_app| {
-            // We have recorded that an app has ownership of the HMAC.
-
-            // If the HMAC is still active, then we need to wait for the operation
-            // to finish and the app, whether it exists or not (it may have crashed),
-            // still owns this capsule. If the HMAC is not active, then
-            // we need to verify that that application still exists, and remove
-            // it as owner if not.
-            if self.active.get() {
-                owning_app == processid
-            } else {
-                // Check the app still exists.
-                //
-                // If the `.enter()` succeeds, then the app is still valid, and
-                // we can check if the owning app matches the one that called
-                // the command. If the `.enter()` fails, then the owning app no
-                // longer exists and we return `true` to signify the
-                // "or_nonexistant" case.
-                self.apps
-                    .enter(owning_app, |_, _| owning_app == processid)
-                    .unwrap_or(true)
-            }
-        });
-
-        // Try the commands where we want to start an operation *not* entered in
-        // an app grant first.
-        if match_or_empty_or_nonexistant
-            && (command_num == 1 || command_num == 2 || command_num == 4)
-        {
-            self.processid.set(processid);
-
-            let _ = self.apps.enter(processid, |app, _| {
-                if command_num == 1 {
-                    // run
-                    // Use key and data to compute hash
-                    // This will trigger a callback once the digest is generated
-                    app.op.set(Some(UserSpaceOp::Run));
-                } else if command_num == 2 {
-                    // update
-                    // Input key and data, don't compute final hash yet
-                    // This will trigger a callback once the data has been added.
-                    app.op.set(Some(UserSpaceOp::Update));
-                } else if command_num == 4 {
-                    // verify
-                    // Use key and data to compute hash and compare it against
-                    // the digest
-                    app.op.set(Some(UserSpaceOp::Verify));
-                }
-            });
-
-            return if let Err(e) = self.run() {
-                self.sha.clear_data();
-                self.processid.clear();
-                self.check_queue();
-                CommandReturn::failure(e)
-            } else {
-                CommandReturn::success()
-            };
-        }
-
         self.apps
-            .enter(processid, |app, kernel_data| {
+            .enter(processid, |app, _kernel_data| {
                 match command_num {
                     // set_algorithm
-                    0 => {
+                    1 => {
                         match data1 {
                             // SHA256
                             0 => {
-                                app.sha_operation = Some(ShaOperation::Sha256);
+                                app.sha_operation = ShaOperation::Sha256;
                                 CommandReturn::success()
                             }
                             // SHA384
                             1 => {
-                                app.sha_operation = Some(ShaOperation::Sha384);
+                                app.sha_operation = ShaOperation::Sha384;
                                 CommandReturn::success()
                             }
                             // SHA512
                             2 => {
-                                app.sha_operation = Some(ShaOperation::Sha512);
+                                app.sha_operation = ShaOperation::Sha512;
                                 CommandReturn::success()
                             }
                             _ => CommandReturn::failure(ErrorCode::NOSUPPORT),
                         }
                     }
 
-                    // run
-                    1 => {
+                    // hash
+                    2 => {
                         // There is an active app, so queue this request (if possible).
                         if app.pending_run_app.is_some() {
                             // No more room in the queue, nowhere to store this
@@ -603,7 +497,7 @@ impl<
                     }
 
                     // update
-                    2 => {
+                    3 => {
                         // There is an active app, so queue this request (if possible).
                         if app.pending_run_app.is_some() {
                             // No more room in the queue, nowhere to store this
@@ -617,75 +511,75 @@ impl<
                         }
                     }
 
-                    // finish
-                    // Compute final hash yet, useful after a update command
-                    3 => {
-                        if app_match {
-                            if let Err(e) = self.calculate_digest() {
-                                let _ = kernel_data
-                                    .schedule_upcall(0, (into_statuscode(e.into()), 0, 0));
-                            }
-                            CommandReturn::success()
-                        } else {
-                            // We don't queue this request, the user has to call
-                            // `update` first.
-                            CommandReturn::failure(ErrorCode::OFF)
-                        }
-                    }
+                    // // finish
+                    // // Compute final hash yet, useful after a update command
+                    // 4 => {
+                    //     if app_match {
+                    //         if let Err(e) = self.calculate_digest() {
+                    //             let _ = kernel_data
+                    //                 .schedule_upcall(0, (into_statuscode(e.into()), 0, 0));
+                    //         }
+                    //         CommandReturn::success()
+                    //     } else {
+                    //         // We don't queue this request, the user has to call
+                    //         // `update` first.
+                    //         CommandReturn::failure(ErrorCode::OFF)
+                    //     }
+                    // }
 
-                    // verify
-                    4 => {
-                        // There is an active app, so queue this request (if possible).
-                        if app.pending_run_app.is_some() {
-                            // No more room in the queue, nowhere to store this
-                            // request.
-                            CommandReturn::failure(ErrorCode::NOMEM)
-                        } else {
-                            // We can store this, so lets do it.
-                            app.pending_run_app = Some(processid);
-                            app.op.set(Some(UserSpaceOp::Verify));
-                            CommandReturn::success()
-                        }
-                    }
+                    // // verify
+                    // 5 => {
+                    //     // There is an active app, so queue this request (if possible).
+                    //     if app.pending_run_app.is_some() {
+                    //         // No more room in the queue, nowhere to store this
+                    //         // request.
+                    //         CommandReturn::failure(ErrorCode::NOMEM)
+                    //     } else {
+                    //         // We can store this, so lets do it.
+                    //         app.pending_run_app = Some(processid);
+                    //         app.op.set(Some(UserSpaceOp::Verify));
+                    //         CommandReturn::success()
+                    //     }
+                    // }
 
-                    // verify_finish
-                    // Use key and data to compute hash and compare it against
-                    // the digest, useful after a update command
-                    5 => {
-                        if app_match {
-                            let _ = kernel_data
-                                .get_readonly_processbuffer(ro_allow::COMPARE)
-                                .and_then(|compare| {
-                                    compare.enter(|compare| {
-                                        let mut static_buffer_len = 0;
-                                        self.dest_buffer.map(|buf| {
-                                            // Determine the size of the static buffer we have
-                                            static_buffer_len = buf.len();
+                    // // verify_finish
+                    // // Use key and data to compute hash and compare it against
+                    // // the digest, useful after a update command
+                    // 6 => {
+                    //     if app_match {
+                    //         let _ = kernel_data
+                    //             .get_readonly_processbuffer(ro_allow::COMPARE)
+                    //             .and_then(|compare| {
+                    //                 compare.enter(|compare| {
+                    //                     let mut static_buffer_len = 0;
+                    //                     self.dest_buffer.map(|buf| {
+                    //                         // Determine the size of the static buffer we have
+                    //                         static_buffer_len = buf.len();
 
-                                            if static_buffer_len > compare.len() {
-                                                static_buffer_len = compare.len()
-                                            }
+                    //                         if static_buffer_len > compare.len() {
+                    //                             static_buffer_len = compare.len()
+                    //                         }
 
-                                            self.data_copied.set(static_buffer_len);
+                    //                         self.data_copied.set(static_buffer_len);
 
-                                            // Copy the data into the static buffer
-                                            compare[..static_buffer_len]
-                                                .copy_to_slice(&mut buf[..static_buffer_len]);
-                                        });
-                                    })
-                                });
+                    //                         // Copy the data into the static buffer
+                    //                         compare[..static_buffer_len]
+                    //                             .copy_to_slice(&mut buf[..static_buffer_len]);
+                    //                     });
+                    //                 })
+                    //             });
 
-                            if let Err(e) = self.verify_digest() {
-                                let _ = kernel_data
-                                    .schedule_upcall(1, (into_statuscode(e.into()), 0, 0));
-                            }
-                            CommandReturn::success()
-                        } else {
-                            // We don't queue this request, the user has to call
-                            // `update` first.
-                            CommandReturn::failure(ErrorCode::OFF)
-                        }
-                    }
+                    //         if let Err(e) = self.verify_digest() {
+                    //             let _ = kernel_data
+                    //                 .schedule_upcall(1, (into_statuscode(e.into()), 0, 0));
+                    //         }
+                    //         CommandReturn::success()
+                    //     } else {
+                    //         // We don't queue this request, the user has to call
+                    //         // `update` first.
+                    //         CommandReturn::failure(ErrorCode::OFF)
+                    //     }
+                    // }
 
                     // default
                     _ => CommandReturn::failure(ErrorCode::NOSUPPORT),
@@ -697,18 +591,4 @@ impl<
     fn allocate_grant(&self, processid: ProcessId) -> Result<(), kernel::process::Error> {
         self.apps.enter(processid, |_, _| {})
     }
-}
-
-#[derive(Copy, Clone, PartialEq)]
-enum UserSpaceOp {
-    Run,
-    Update,
-    Verify,
-}
-
-#[derive(Default)]
-pub struct App {
-    pending_run_app: Option<ProcessId>,
-    sha_operation: Option<ShaOperation>,
-    op: Cell<Option<UserSpaceOp>>,
 }
