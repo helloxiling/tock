@@ -593,6 +593,7 @@ impl Write for DebugWriterWrapper {
 }
 
 /// Write a debug message without a trailing newline.
+#[cfg(not(feature = "no_debug_subsystem"))]
 pub fn debug_print(args: Arguments) {
     let writer = unsafe { get_debug_writer() };
 
@@ -600,7 +601,11 @@ pub fn debug_print(args: Arguments) {
     writer.publish_bytes();
 }
 
+#[cfg(feature = "no_debug_subsystem")]
+pub fn debug_print(_args: Arguments) {}
+
 /// Write a debug message with a trailing newline.
+#[cfg(not(feature = "no_debug_subsystem"))]
 pub fn debug_println(args: Arguments) {
     let writer = unsafe { get_debug_writer() };
 
@@ -609,7 +614,11 @@ pub fn debug_println(args: Arguments) {
     writer.publish_bytes();
 }
 
+#[cfg(feature = "no_debug_subsystem")]
+pub fn debug_println(_args: Arguments) {}
+
 /// Write a [`ReadableProcessSlice`] to the debug output.
+#[cfg(not(feature = "no_debug_subsystem"))]
 pub fn debug_slice(slice: &ReadableProcessSlice) -> usize {
     let writer = unsafe { get_debug_writer() };
     let mut total = 0;
@@ -626,10 +635,21 @@ pub fn debug_slice(slice: &ReadableProcessSlice) -> usize {
     total
 }
 
+#[cfg(feature = "no_debug_subsystem")]
+pub fn debug_slice(_slice: &ReadableProcessSlice) -> usize {
+    0
+}
+
 /// Return how many bytes are remaining in the internal debug buffer.
+#[cfg(not(feature = "no_debug_subsystem"))]
 pub fn debug_available_len() -> usize {
     let writer = unsafe { get_debug_writer() };
     writer.available_len()
+}
+
+#[cfg(feature = "no_debug_subsystem")]
+pub fn debug_available_len() -> usize {
+    0
 }
 
 fn write_header(writer: &mut DebugWriterWrapper, (file, line): &(&'static str, u32)) -> Result {
@@ -640,6 +660,7 @@ fn write_header(writer: &mut DebugWriterWrapper, (file, line): &(&'static str, u
 
 /// Write a debug message with file and line information without a trailing
 /// newline.
+#[cfg(not(feature = "no_debug_subsystem"))]
 pub fn debug_verbose_print(args: Arguments, file_line: &(&'static str, u32)) {
     let writer = unsafe { get_debug_writer() };
 
@@ -648,8 +669,12 @@ pub fn debug_verbose_print(args: Arguments, file_line: &(&'static str, u32)) {
     writer.publish_bytes();
 }
 
+#[cfg(feature = "no_debug_subsystem")]
+pub fn debug_verbose_print(_args: Arguments, _file_line: &(&'static str, u32)) {}
+
 /// Write a debug message with file and line information with a trailing
 /// newline.
+#[cfg(not(feature = "no_debug_subsystem"))]
 pub fn debug_verbose_println(args: Arguments, file_line: &(&'static str, u32)) {
     let writer = unsafe { get_debug_writer() };
 
@@ -658,6 +683,9 @@ pub fn debug_verbose_println(args: Arguments, file_line: &(&'static str, u32)) {
     let _ = writer.write_str("\r\n");
     writer.publish_bytes();
 }
+
+#[cfg(feature = "no_debug_subsystem")]
+pub fn debug_verbose_println(_args: Arguments, _file_line: &(&'static str, u32)) {}
 
 /// In-kernel `println()` debugging.
 #[cfg(not(feature = "no_debug_subsystem"))]
