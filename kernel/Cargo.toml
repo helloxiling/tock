@@ -34,6 +34,12 @@ trace_syscalls = []
 debug_load_processes = []
 no_debug_panics = []
 debug_process_credentials = []
+# Caliptra MCU size-opt experiment (Tier C):
+#   - Replaces the body of the kernel `debug!`/`debug_verbose!`/`debug_flush_queue!`
+#     macros with no-ops at the kernel crate compile site.
+#   - Selects `ProcessStandardDebugMinimal` in `process_loading.rs` instead of
+#     the hardcoded `Full` variant, saving ~6 KB of process-debug state.
+no_debug_subsystem = []
 
 [lints]
 workspace = true

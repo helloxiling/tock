@@ -660,6 +660,7 @@ pub fn debug_verbose_println(args: Arguments, file_line: &(&'static str, u32)) {
 }
 
 /// In-kernel `println()` debugging.
+#[cfg(not(feature = "no_debug_subsystem"))]
 #[macro_export]
 macro_rules! debug {
     () => ({
@@ -674,7 +675,16 @@ macro_rules! debug {
     });
 }
 
+/// In-kernel `println()` debugging — no-op variant for the
+/// `no_debug_subsystem` size-optimization feature.
+#[cfg(feature = "no_debug_subsystem")]
+#[macro_export]
+macro_rules! debug {
+    ($($arg:tt)*) => {{}};
+}
+
 /// In-kernel `println()` debugging that can take a process slice.
+#[cfg(not(feature = "no_debug_subsystem"))]
 #[macro_export]
 macro_rules! debug_process_slice {
     ($msg:expr $(,)?) => {{
@@ -682,7 +692,17 @@ macro_rules! debug_process_slice {
     }};
 }
 
+#[cfg(feature = "no_debug_subsystem")]
+#[macro_export]
+macro_rules! debug_process_slice {
+    ($msg:expr $(,)?) => {{
+        let _ = $msg;
+        0usize
+    }};
+}
+
 /// In-kernel `println()` debugging with filename and line numbers.
+#[cfg(not(feature = "no_debug_subsystem"))]
 #[macro_export]
 macro_rules! debug_verbose {
     () => ({
@@ -703,6 +723,12 @@ macro_rules! debug_verbose {
             &_FILE_LINE
         })
     });
+}
+
+#[cfg(feature = "no_debug_subsystem")]
+#[macro_export]
+macro_rules! debug_verbose {
+    ($($arg:tt)*) => {{}};
 }
 
 /// Prints out the expression and its location, then returns it.
