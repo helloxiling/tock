@@ -145,6 +145,20 @@ pub fn load_processes<C: Chip>(
     fault_policy: &'static dyn ProcessFaultPolicy,
     _capability_management: &dyn ProcessManagementCapability,
 ) -> Result<(), ProcessLoadError> {
+    // Caliptra MCU size-opt experiment: select the unit-struct `()` impl of
+    // `ProcessStandardDebug` (the minimal form) under `no_debug_subsystem`,
+    // which removes the ~6 KB `ProcessStandardDebugFullInner` per-process
+    // state, accessors, and printers from the final image.
+    #[cfg(feature = "no_debug_subsystem")]
+    load_processes_from_flash::<C, ()>(
+        kernel,
+        chip,
+        app_flash,
+        app_memory,
+        &mut procs,
+        fault_policy,
+    )?;
+    #[cfg(not(feature = "no_debug_subsystem"))]
     load_processes_from_flash::<C, ProcessStandardDebugFull>(
         kernel,
         chip,
